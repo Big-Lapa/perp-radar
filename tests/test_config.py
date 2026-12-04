@@ -48,3 +48,20 @@ def test_nonsense_aggregator_settings_are_rejected(
 
     with pytest.raises(ValidationError):
         load()
+
+
+def test_ingestor_defaults() -> None:
+    settings = load()
+
+    assert settings.binance_ws_url.startswith("wss://fstream.binance.com/market/")
+    assert settings.bybit_rest_url == "https://api.bybit.com"
+    assert settings.binance_rest_url == "https://fapi.binance.com"
+    assert (settings.bybit_metrics_port, settings.binance_metrics_port) == (9101, 9102)
+    assert settings.rest_weight_per_minute == 600
+
+
+def test_empty_rest_budget_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REST_WEIGHT_PER_MINUTE", "0")
+
+    with pytest.raises(ValidationError):
+        load()
