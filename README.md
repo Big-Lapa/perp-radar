@@ -17,10 +17,12 @@ uv run python -m perp_radar.ingestor bybit
 uv run python -m perp_radar.ingestor binance
 uv run python -m perp_radar.aggregator
 uv run python -m perp_radar.api
+uv run python -m perp_radar.alerts
+uv run python -m perp_radar.notifier
 ```
 
-Ingestor metrics: http://127.0.0.1:9101/metrics (Bybit) and
-http://127.0.0.1:9102/metrics (Binance).
+Metrics: http://127.0.0.1:9101/metrics (Bybit ingestor), 9102 (Binance
+ingestor), 9103 (alerts) and 9104 (notifier).
 
 ## API
 
@@ -42,11 +44,43 @@ interval is still running or has a hole. A snapshot older than a minute is marke
 
 How the candles query was measured and tuned: [docs/performance.md](docs/performance.md).
 
+## Alerts
+
+| Rule | Fires when | Quiet for |
+|---|---|---|
+| basis | z-score over 24h at least 3 and basis at least 0.1%, either sign | 1h |
+| funding | rate at least 0.05% per funding interval, either sign | 8h |
+| liquidations | last 5m at least 5x the 24h average and at least $1M | 30m |
+| open interest | changed by 3% or more in 15m | 1h |
+
+All numbers are settings, see [.env.example](.env.example). The quiet time is per
+rule and symbol. Only minutes that closed less than 5 minutes ago are judged.
+
+An alert and its outbox row are written in one transaction. Debezium publishes
+the row to the `alerts` topic and the notifier sends it to Telegram, at least
+once: a rare duplicate is possible, an alert older than an hour is not sent.
+For Telegram set `TELEGRAM_BOT_TOKEN` (from @BotFather) and `TELEGRAM_CHAT_ID`
+in `.env`.
+
+PostgreSQL keeps at most 1 GB of log for Debezium. If Kafka Connect stays down
+longer than that, the replication slot is lost along with the unpublished
+alerts. To recreate it:
+
+```
+curl.exe -X DELETE http://127.0.0.1:8083/connectors/perp-radar-outbox
+docker compose exec postgres psql -U perp_radar -c "SELECT pg_drop_replication_slot('perp_radar_outbox')"
+docker compose up -d connect-init
+```
+
+The same first command followed by the last one applies a changed connector config.
+
 ## Known limits
 
 - Binance pushes only the largest liquidation of a symbol in each second, so its
   liquidation sums are lower than what really happened.
 - Binance open interest is polled over REST every 10 seconds.
 - Gaps in the data are logged and counted, not filled.
+- The funding rule compares the rate per interval, so symbols settling every 4h
+  or 1h are underrated.
 
 Stack: Python 3.12, asyncio, Kafka, PostgreSQL, FastAPI, SQLAlchemy, Debezium, Docker.
