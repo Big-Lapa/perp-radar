@@ -50,7 +50,8 @@ class Liquidation(Event):
 class DeadLetter(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    exchange: Exchange
+    # unknown when a record on a topic cannot be attributed to anyone
+    exchange: Exchange | Literal["unknown"]
     stream: str
     payload: str
     error: str
