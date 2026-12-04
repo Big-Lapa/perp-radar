@@ -1,4 +1,7 @@
-"""Runs against the compose Postgres and is skipped when it is not there."""
+"""Runs against the compose Postgres and is skipped when it is not there.
+
+With REQUIRE_POSTGRES=1, as in CI, a missing Postgres fails the run instead.
+"""
 
 import asyncio
 import os
@@ -6,7 +9,7 @@ import statistics
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, NoReturn
 
 import asyncpg
 import pytest
@@ -37,12 +40,19 @@ async def recreate_database() -> None:
         await connection.close()
 
 
+def postgres_unavailable(error: OSError) -> NoReturn:
+    # a pipeline that skips these would stay green without checking any of the sql
+    if os.environ.get("REQUIRE_POSTGRES") == "1":
+        pytest.fail(f"REQUIRE_POSTGRES is set, but postgres is not reachable: {error}")
+    pytest.skip(f"postgres is not running: {error}")
+
+
 @pytest.fixture(scope="module")
 def migrated() -> None:
     try:
         asyncio.run(recreate_database())
     except OSError as error:
-        pytest.skip(f"postgres is not running: {error}")
+        postgres_unavailable(error)
     upgrade(URL)
 
 
