@@ -1,13 +1,17 @@
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 
+import structlog
 from aiokafka import TopicPartition
 
 from perp_radar import kafka
 from perp_radar.aggregator.bars import LiveState
 from perp_radar.aggregator.engine import Aggregator, BarStore, Source
+from perp_radar.db import StoreUnavailable
 from perp_radar.events import DeadLetter, Liquidation, Ticker, Trade
+from perp_radar.ingestor.backoff import backoff_delay
 
 Event = Trade | Ticker | Liquidation
 
@@ -21,6 +25,8 @@ TOPICS = list(_MODELS)
 _POLL_MS = 1000
 # a poll with nothing older than this means the end of the topics is reached
 _FRESH = timedelta(seconds=10)
+
+log = structlog.get_logger()
 
 
 class Message(Protocol):
@@ -40,6 +46,14 @@ class Consumer(Protocol):
     async def getmany(self, *, timeout_ms: int) -> Mapping[Any, Sequence[Message]]: ...
 
     async def commit(self, offsets: dict[Any, int]) -> None: ...
+
+    def assignment(self) -> set[Any]: ...
+
+    async def committed(self, partition: Any) -> int | None: ...
+
+    def seek(self, partition: Any, offset: int) -> None: ...
+
+    async def seek_to_beginning(self, *partitions: Any) -> None: ...
 
 
 class Store(BarStore, Protocol):
@@ -94,12 +108,33 @@ class AggregatorService:
         self._maintained: date | None = None
         self._committed: dict[tuple[str, int], int] = {}
 
-    async def run(self) -> None:
+    async def run(
+        self,
+        *,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        delay: Callable[[int], float] = backoff_delay,
+    ) -> None:
+        """Runs until cancelled, waiting out a database that is unavailable."""
+        attempt = 0
         while True:
-            await self.step()
+            try:
+                read = await self.step()
+            except StoreUnavailable as error:
+                pause = delay(attempt)
+                log.warning("database unavailable", error=str(error), retry_in=round(pause, 2))
+                attempt += 1
+                await self._rewind()
+                await sleep(pause)
+            else:
+                # an empty poll has not necessarily touched the database
+                if read:
+                    attempt = 0
 
-    async def step(self) -> None:
-        """One poll. Offsets are committed only after everything they cover is stored."""
+    async def step(self) -> bool:
+        """One poll, true if it brought records.
+
+        Offsets are committed only after everything they cover is stored.
+        """
         today = self._clock().date()
         if today != self._maintained:
             await self._store.maintain_partitions(today)
@@ -129,6 +164,20 @@ class AggregatorService:
         for letter in letters:
             await self._publish(letter)
         await self._commit()
+        return any(batches.values())
+
+    async def _rewind(self) -> None:
+        """Drops what is only in memory and goes back to the last commit."""
+        # a failed step leaves part of its batch unprocessed, so reading again is the
+        # only way not to lose it; offsets stored in the bars keep that from counting twice
+        self._aggregator.reset()
+        for partition in self._consumer.assignment():
+            offset = await self._consumer.committed(partition)
+            # seek_to_committed() would stay in place without a commit, or with a commit of 0
+            if offset is None:
+                await self._consumer.seek_to_beginning(partition)
+            else:
+                self._consumer.seek(partition, offset)
 
     async def _write_live(self) -> None:
         now = self._clock()

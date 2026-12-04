@@ -26,6 +26,9 @@ uv run python -m perp_radar.notifier
 Metrics: http://127.0.0.1:9101/metrics (Bybit ingestor), 9102 (Binance
 ingestor), 9103 (alerts) and 9104 (notifier).
 
+The aggregator waits out a PostgreSQL restart: it goes back to the last
+committed Kafka offsets and reads again, without counting anything twice.
+
 ## API
 
 Listens on http://127.0.0.1:8000, without authentication. Interactive docs are at
@@ -82,15 +85,23 @@ The same first command followed by the last one applies a changed connector conf
 uv run ruff check
 uv run ruff format --check
 uv run mypy
-uv run pytest
+uv run pytest --cov
+uv run pytest -m e2e
 ```
 
-Tests of the SQL use the compose Postgres and are skipped without it. CI sets
-`REQUIRE_POSTGRES=1`, which turns that skip into a failure.
+Tests of the SQL and of the API over it use the compose Postgres and are skipped
+without it. CI sets `REQUIRE_POSTGRES=1`, which turns that skip into a failure.
+`--cov` fails below 85% coverage.
 
-GitHub Actions runs these on every pull request. [.gitlab-ci.yml](.gitlab-ci.yml)
-has the same Python steps; its commands were tried locally in the same image, the
-file has not run on GitLab itself.
+The end-to-end tests need only Docker: they start their own Kafka and PostgreSQL,
+run the aggregator against them and restart the database under it. A plain
+`pytest` leaves them out.
+
+GitHub Actions runs all of this on every pull request.
+[.gitlab-ci.yml](.gitlab-ci.yml) has the same Python steps except the end-to-end
+tests, which there would need Docker-in-Docker on a privileged runner. Its
+commands were tried locally in the same image, the file has not run on GitLab
+itself.
 
 ## Known limits
 
