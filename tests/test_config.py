@@ -65,3 +65,18 @@ def test_empty_rest_budget_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValidationError):
         load()
+
+
+def test_api_defaults() -> None:
+    settings = load()
+
+    # no authentication, so it must not listen on the network unless asked to
+    assert (settings.api_host, settings.api_port) == ("127.0.0.1", 8000)
+    assert settings.stale_after_seconds == 60
+
+
+def test_zero_freshness_window_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STALE_AFTER_SECONDS", "0")
+
+    with pytest.raises(ValidationError):
+        load()
