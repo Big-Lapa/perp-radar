@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     rest_weight_per_minute: Annotated[int, Field(gt=0)] = 600
     bybit_metrics_port: int = 9101
     binance_metrics_port: int = 9102
+    # the api has no authentication, expose it only on purpose
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
+    stale_after_seconds: Annotated[float, Field(gt=0)] = 60
     log_level: str = "INFO"
 
     @field_validator("symbols", mode="before")
