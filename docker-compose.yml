@@ -36,7 +36,7 @@ services:
     entrypoint: ["/bin/bash", "-ec"]
     command:
       - |
-        for topic in md.trades md.tickers md.liquidations md.dlq; do
+        for topic in md.trades md.tickers md.liquidations md.dlq alerts; do
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
             --create --if-not-exists --topic "$$topic" \
             --partitions 6 --replication-factor 1 --config retention.ms=259200000
@@ -44,6 +44,14 @@ services:
 
   postgres:
     image: postgres:18
+    command:
+      - postgres
+      # debezium reads the outbox from the write ahead log
+      - -c
+      - wal_level=logical
+      # a connector that stays down loses its slot instead of filling the disk
+      - -c
+      - max_slot_wal_keep_size=1GB
     ports:
       - "127.0.0.1:5432:5432"
       # without the ipv6 loopback every connection to "localhost" stalls on windows
@@ -60,6 +68,46 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+
+  connect:
+    image: quay.io/debezium/connect:3.7
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:19092
+      GROUP_ID: connect
+      CONFIG_STORAGE_TOPIC: connect.configs
+      OFFSET_STORAGE_TOPIC: connect.offsets
+      STATUS_STORAGE_TOPIC: connect.status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_REST_ADVERTISED_HOST_NAME: connect
+      # lets the connector config name these variables instead of holding the password
+      CONNECT_CONFIG_PROVIDERS: env
+      CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+      POSTGRES_USER: ${POSTGRES_USER:-perp_radar}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-perp_radar}
+      POSTGRES_DB: ${POSTGRES_DB:-perp_radar}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://connect:8083/connectors"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  connect-init:
+    image: quay.io/debezium/connect:3.7
+    depends_on:
+      connect:
+        condition: service_healthy
+    volumes:
+      - ./deploy/debezium:/debezium:ro
+    entrypoint: ["/bin/bash", "/debezium/register.sh"]
 
 volumes:
   kafka-data:
