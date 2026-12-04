@@ -30,6 +30,17 @@ packages = ["src/perp_radar"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+addopts = ["--strict-markers", "-m", "not e2e"]
+markers = ["e2e: needs docker, starts its own kafka and postgres"]
+
+[tool.coverage.run]
+source = ["perp_radar"]
+
+# checked only when pytest runs with --cov
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
 
 [tool.ruff]
 line-length = 100
@@ -64,5 +75,7 @@ dev = [
     "mypy>=2.4.1",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
+    "testcontainers[kafka,postgres]>=4.15.0",
 ]
