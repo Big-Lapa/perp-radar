@@ -1,0 +1,27 @@
+from typing import Annotated
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    # .env also holds variables that only docker compose reads
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    # NoDecode: a plain comma-separated list instead of JSON
+    symbols: Annotated[list[str], NoDecode, Field(min_length=1)] = [
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+    ]
+    kafka_bootstrap_servers: str = "localhost:9092"
+    bybit_ws_url: str = "wss://stream.bybit.com/v5/public/linear"
+    log_level: str = "INFO"
+
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def split_symbols(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        symbols = (part.strip().upper() for part in value.split(","))
+        return list(dict.fromkeys(s for s in symbols if s))

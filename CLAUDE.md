@@ -23,8 +23,10 @@ and compare it with the Java/C# equivalent. Do not put these explanations in cod
 
 ## Tests
 
-Tests are written in stage 6, before the project is shown publicly.
-Until then keep the code testable: pure functions for aggregation and rules,
+Every stage is test-first: agree on the plan, write the unit tests, wait for
+Andrei to review them, then implement. Do not edit approved tests without asking.
+Functional, e2e and load tests plus CI come in stage 6.
+Keep the code testable: pure functions for parsing, aggregation and rules,
 I/O at the edges, dependencies passed in.
 
 ## Comments and commit messages: write like a human engineer
