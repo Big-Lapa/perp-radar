@@ -112,7 +112,8 @@ Every rule has a cooldown per symbol. Thresholds live in config.
 
 ## Stages
 
-Each stage: plan in chat → Andrei's ok → code → demo → commits.
+Each stage: plan in chat → Andrei's ok → unit tests → Andrei's review → code →
+demo → commits.
 
 1. **Skeleton and Bybit ingestor**
    uv project, ruff, mypy, settings, logging; docker-compose with Kafka (KRaft) and
@@ -144,7 +145,7 @@ Each stage: plan in chat → Andrei's ok → code → demo → commits.
    *Done when:* a forced rule fires and the message arrives in Telegram.
 
 6. **Tests, load test, CI, docs**
-   - unit: normalization, bar aggregation, basis/z-score, rules
+   - unit: fill the gaps left by the per-stage tests
    - functional: API against a test database
    - e2e: Testcontainers (Kafka + Postgres): events in → bars and state out
    - load: record a live stream to JSONL, replay it at max speed, measure
