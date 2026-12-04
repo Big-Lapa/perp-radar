@@ -30,3 +30,21 @@ def test_empty_symbol_list_is_rejected(monkeypatch: pytest.MonkeyPatch, value: s
 
     with pytest.raises(ValidationError):
         load()
+
+
+def test_aggregator_defaults() -> None:
+    settings = load()
+
+    assert settings.database_url.startswith("postgresql+asyncpg://")
+    assert settings.bar_grace_seconds == 5
+    assert settings.retention_days == 90
+
+
+@pytest.mark.parametrize(("name", "value"), [("BAR_GRACE_SECONDS", "-1"), ("RETENTION_DAYS", "0")])
+def test_nonsense_aggregator_settings_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError):
+        load()

@@ -16,6 +16,9 @@ class Settings(BaseSettings):
     ]
     kafka_bootstrap_servers: str = "localhost:9092"
     bybit_ws_url: str = "wss://stream.bybit.com/v5/public/linear"
+    database_url: str = "postgresql+asyncpg://perp_radar:perp_radar@localhost:5432/perp_radar"
+    bar_grace_seconds: Annotated[float, Field(ge=0)] = 5
+    retention_days: Annotated[int, Field(gt=0)] = 90
     log_level: str = "INFO"
 
     @field_validator("symbols", mode="before")

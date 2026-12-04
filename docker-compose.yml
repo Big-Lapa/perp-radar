@@ -46,6 +46,8 @@ services:
     image: postgres:18
     ports:
       - "127.0.0.1:5432:5432"
+      # without the ipv6 loopback every connection to "localhost" stalls on windows
+      - "[::1]:5432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-perp_radar}
       # local development default, the port is bound to localhost only
