@@ -197,3 +197,50 @@ async def test_publish_failure_stops_the_ingestor() -> None:
         with pytest.raises(RuntimeError, match="kafka is down"):
             await harness.ingestor(publish=broken_publish).run()
     assert harness.connects == 1
+
+
+class BybitLikeSocket(FakeSocket):
+    """Rejects a whole subscribe request if any topic in it is unknown, as bybit does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inbox: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send(self, message: str) -> None:
+        await super().send(message)
+        request = self.sent[-1]
+        if request["op"] != "subscribe":
+            return
+        rejected = any(topic.endswith(".NOSUCHUSDT") for topic in request["args"])
+        reply = {"success": not rejected, "ret_msg": "", "op": "subscribe"}
+        self.inbox.put_nowait(json.dumps(reply))
+        if "publicTrade.BTCUSDT" in request["args"] and not rejected:
+            self.inbox.put_nowait(trade_message())
+
+    async def recv(self) -> str:
+        return await self.inbox.get()
+
+
+async def test_unknown_symbol_does_not_block_the_others() -> None:
+    harness = Harness(BybitLikeSocket())
+
+    await run_until(
+        harness.ingestor(symbols=["NOSUCHUSDT", "BTCUSDT"]),
+        lambda: len(harness.published) == 1,
+    )
+
+    assert isinstance(harness.published[0], Trade)
+
+
+async def test_every_symbol_is_subscribed_separately_on_every_connection() -> None:
+    first, second = FakeSocket(dropped()), FakeSocket(trade_message())
+    harness = Harness(first, second)
+
+    await run_until(
+        harness.ingestor(symbols=["BTCUSDT", "ETHUSDT"]),
+        lambda: len(harness.published) == 1,
+    )
+
+    for socket in (first, second):
+        requested = [{t.split(".")[1] for t in m["args"]} for m in socket.ops("subscribe")]
+        assert requested == [{"BTCUSDT"}, {"ETHUSDT"}]

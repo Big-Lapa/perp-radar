@@ -78,7 +78,10 @@ class BybitIngestor:
             try:
                 async with self._connect() as socket:
                     self._parser.reset()
-                    await socket.send(subscribe_message(self._symbols))
+                    # bybit rejects a whole request over one unknown topic, so a mistyped
+                    # symbol must not share a request with the others
+                    for symbol in self._symbols:
+                        await socket.send(subscribe_message([symbol]))
                     log.info("connected to bybit", symbols=self._symbols)
                     pinger = asyncio.create_task(self._ping(socket))
                     try:
