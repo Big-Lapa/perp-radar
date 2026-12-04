@@ -35,6 +35,8 @@ _MIN_ZSCORE_SAMPLES = 60
 # how far past the hour mark an older bar may be and still serve as "an hour ago"
 _OI_TOLERANCE = timedelta(minutes=5)
 CONNECT_ARGS = {"timeout": 5, "command_timeout": 10}
+# a backlog is written in large batches, which must not be cut off and retried for ever
+_WRITE_CONNECT_ARGS = CONNECT_ARGS | {"command_timeout": 60}
 # asyncpg lets some of its own errors and plain socket errors through unwrapped
 _DATABASE_ERRORS = (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
 
@@ -195,8 +197,12 @@ def upgrade(url: str) -> None:
 
 
 class Database:
+    """The aggregator's tables. A database that fails is reported as StoreUnavailable."""
+
     def __init__(self, url: str, *, retention_days: int = 90) -> None:
-        self._engine = create_async_engine(url)
+        self._engine = create_async_engine(
+            url, pool_pre_ping=True, connect_args=_WRITE_CONNECT_ARGS
+        )
         self._retention = timedelta(days=retention_days)
         self._partitions: set[date] = set()
 
@@ -207,7 +213,7 @@ class Database:
         query = select(bars).where(
             bars.c.exchange == exchange, bars.c.symbol == symbol, bars.c.ts == ts
         )
-        async with self._engine.connect() as connection:
+        async with database_errors(), self._engine.connect() as connection:
             row = (await connection.execute(query)).mappings().one_or_none()
         return None if row is None else Bar(**{name: row[name] for name in _BAR_FIELDS})
 
@@ -215,14 +221,15 @@ class Database:
         """Overwrites whole bars in one transaction."""
         if not items:
             return
-        await self._create_partitions({bar.ts.astimezone(UTC).date() for bar in items})
         statement = insert(bars)
         statement = statement.on_conflict_do_update(
             index_elements=list(bars.primary_key),
             set_={c.name: statement.excluded[c.name] for c in bars.c if not c.primary_key},
         )
-        async with self._engine.begin() as connection:
-            await connection.execute(statement, [asdict(bar) for bar in items])
+        async with database_errors():
+            await self._create_partitions({bar.ts.astimezone(UTC).date() for bar in items})
+            async with self._engine.begin() as connection:
+                await connection.execute(statement, [asdict(bar) for bar in items])
 
     async def save_live(self, states: Sequence[LiveState]) -> None:
         if not states:
@@ -238,12 +245,12 @@ class Database:
                 symbol_state.c.updated_at <= statement.excluded.updated_at,
             ),
         )
-        async with self._engine.begin() as connection:
+        async with database_errors(), self._engine.begin() as connection:
             await connection.execute(statement, [asdict(state) for state in states])
 
     async def refresh_stats(self, symbols: set[tuple[str, str]]) -> None:
         """Recalculates windowed statistics as of the newest bar of every symbol."""
-        async with self._engine.begin() as connection:
+        async with database_errors(), self._engine.begin() as connection:
             for exchange, symbol in sorted(symbols):
                 latest = await connection.scalar(
                     select(func.max(bars.c.ts)).where(
@@ -267,16 +274,19 @@ class Database:
                 )
 
     async def list_partitions(self) -> list[date]:
-        async with self._engine.connect() as connection:
+        async with database_errors(), self._engine.connect() as connection:
             return await _list_partitions(connection)
 
     async def maintain_partitions(self, today: date) -> None:
-        await self._create_partitions({today + timedelta(days=n) for n in range(_DAYS_AHEAD + 1)})
-        async with self._engine.begin() as connection:
-            for day in await _list_partitions(connection):
-                if day < today - self._retention:
-                    await connection.execute(text(f"DROP TABLE {_partition_name(day)}"))
-                    self._partitions.discard(day)
+        async with database_errors():
+            await self._create_partitions(
+                {today + timedelta(days=n) for n in range(_DAYS_AHEAD + 1)}
+            )
+            async with self._engine.begin() as connection:
+                for day in await _list_partitions(connection):
+                    if day < today - self._retention:
+                        await connection.execute(text(f"DROP TABLE {_partition_name(day)}"))
+                        self._partitions.discard(day)
 
     async def _create_partitions(self, days: set[date]) -> None:
         missing = sorted(days - self._partitions)
