@@ -25,6 +25,8 @@ and compare it with the Java/C# equivalent. Do not put these explanations in cod
 
 Every stage is test-first: agree on the plan, write the unit tests, wait for
 Andrei to review them, then implement. Do not edit approved tests without asking.
+SQL that cannot be checked without a database gets a few tests against the compose
+Postgres, in a separate `_test` database; they are skipped when it is not running.
 Functional, e2e and load tests plus CI come in stage 6.
 Keep the code testable: pure functions for parsing, aggregation and rules,
 I/O at the edges, dependencies passed in.

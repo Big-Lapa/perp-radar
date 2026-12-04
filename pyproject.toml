@@ -6,8 +6,11 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "aiokafka>=0.15.0",
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
+    "sqlalchemy[asyncio]>=2.1.9",
     "structlog>=26.1.0",
     "websockets>=17.4",
 ]
@@ -41,13 +44,14 @@ files = ["src", "tests", "tools"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = "aiokafka.*"
+module = ["aiokafka.*", "asyncpg.*"]
 ignore_missing_imports = true
 
-# tests assign to frozen models on purpose and build messages from **dicts
+# tests assign to frozen models on purpose, build messages from **dicts and
+# compare Decimal fields with plain ints
 [[tool.mypy.overrides]]
 module = "tests.*"
-disable_error_code = ["misc", "arg-type"]
+disable_error_code = ["misc", "arg-type", "comparison-overlap"]
 
 [dependency-groups]
 dev = [
