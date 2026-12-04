@@ -1,14 +1,16 @@
 import asyncio
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from aiokafka import AIOKafkaProducer
 
-from perp_radar.events import DeadLetter, Liquidation, Ticker, Trade
+from perp_radar.events import DeadLetter, Exchange, Liquidation, Ticker, Trade
 
 TRADES = "md.trades"
 TICKERS = "md.tickers"
 LIQUIDATIONS = "md.liquidations"
 DEAD_LETTERS = "md.dlq"
+# filled by debezium from the outbox table
+ALERTS = "alerts"
 
 Item = Trade | Ticker | Liquidation | DeadLetter
 
@@ -29,6 +31,17 @@ class Record(NamedTuple):
 def to_record(item: Item) -> Record:
     key = item.exchange if isinstance(item, DeadLetter) else item.key
     return Record(_TOPICS[type(item)], key.encode(), item.model_dump_json().encode())
+
+
+def exchange_of(key: bytes | None) -> Exchange | Literal["unknown"]:
+    """The exchange an `exchange:symbol` key belongs to."""
+    match (key or b"").partition(b":")[0]:
+        case b"bybit":
+            return "bybit"
+        case b"binance":
+            return "binance"
+        case _:
+            return "unknown"
 
 
 class KafkaPublisher:

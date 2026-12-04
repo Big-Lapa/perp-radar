@@ -1,8 +1,10 @@
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 
+import asyncpg
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import (
@@ -14,12 +16,14 @@ from sqlalchemy import (
     Numeric,
     Table,
     Text,
+    Uuid,
     func,
     or_,
     select,
     text,
 )
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from perp_radar.aggregator.bars import Bar, LiveState
@@ -30,6 +34,9 @@ _DAYS_AHEAD = 2
 _MIN_ZSCORE_SAMPLES = 60
 # how far past the hour mark an older bar may be and still serve as "an hour ago"
 _OI_TOLERANCE = timedelta(minutes=5)
+CONNECT_ARGS = {"timeout": 5, "command_timeout": 10}
+# asyncpg lets some of its own errors and plain socket errors through unwrapped
+_DATABASE_ERRORS = (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
 
 metadata = MetaData()
 _TIMESTAMP = DateTime(timezone=True)
@@ -80,6 +87,29 @@ symbol_state = Table(
     Column("liq_long_1h_usd", Numeric),
     Column("liq_short_1h_usd", Numeric),
     Column("stats_at", _TIMESTAMP),
+)
+
+alerts = Table(
+    "alerts",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("rule", Text, nullable=False),
+    Column("exchange", Text, nullable=False),
+    Column("symbol", Text, nullable=False),
+    Column("ts", _TIMESTAMP, nullable=False),
+    Column("readings", JSONB, nullable=False),
+    Column("created_at", _TIMESTAMP, nullable=False, server_default=func.now()),
+)
+
+# the column names are the ones the debezium event router expects
+outbox = Table(
+    "outbox",
+    metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("aggregatetype", Text, nullable=False),
+    Column("aggregateid", Text, nullable=False),
+    Column("type", Text, nullable=False),
+    Column("payload", JSONB, nullable=False),
 )
 
 _BAR_FIELDS = [f.name for f in fields(Bar)]
@@ -142,6 +172,18 @@ _PARTITIONS = text(
     WHERE pg_inherits.inhparent = 'bars_1m'::regclass
     """
 )
+
+
+class StoreUnavailable(Exception):
+    pass
+
+
+@asynccontextmanager
+async def database_errors() -> AsyncIterator[None]:
+    try:
+        yield
+    except _DATABASE_ERRORS as error:
+        raise StoreUnavailable(repr(error)) from error
 
 
 def upgrade(url: str) -> None:
