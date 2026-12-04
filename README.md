@@ -1,5 +1,7 @@
 # perp-radar
 
+[![CI](https://github.com/Big-Lapa/perp-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/Big-Lapa/perp-radar/actions/workflows/ci.yml)
+
 Real-time market state for perpetual futures on Bybit and Binance.
 
 Exchange streams go to Kafka. A consumer builds minute bars and a per-symbol
@@ -73,6 +75,22 @@ docker compose up -d connect-init
 ```
 
 The same first command followed by the last one applies a changed connector config.
+
+## Checks
+
+```
+uv run ruff check
+uv run ruff format --check
+uv run mypy
+uv run pytest
+```
+
+Tests of the SQL use the compose Postgres and are skipped without it. CI sets
+`REQUIRE_POSTGRES=1`, which turns that skip into a failure.
+
+GitHub Actions runs these on every pull request. [.gitlab-ci.yml](.gitlab-ci.yml)
+has the same Python steps; its commands were tried locally in the same image, the
+file has not run on GitLab itself.
 
 ## Known limits
 
