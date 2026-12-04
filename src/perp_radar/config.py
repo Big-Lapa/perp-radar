@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://perp_radar:perp_radar@localhost:5432/perp_radar"
     bar_grace_seconds: Annotated[float, Field(ge=0)] = 5
     retention_days: Annotated[int, Field(gt=0)] = 90
+    bybit_rest_url: str = "https://api.bybit.com"
+    binance_ws_url: str = "wss://fstream.binance.com/market/ws"
+    binance_rest_url: str = "https://fapi.binance.com"
+    rest_weight_per_minute: Annotated[int, Field(gt=0)] = 600
+    bybit_metrics_port: int = 9101
+    binance_metrics_port: int = 9102
     log_level: str = "INFO"
 
     @field_validator("symbols", mode="before")

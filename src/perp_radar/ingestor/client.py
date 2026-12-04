@@ -9,8 +9,9 @@ import structlog
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import WebSocketException
 
+from perp_radar.ingestor import binance, bybit
 from perp_radar.ingestor.backoff import backoff_delay
-from perp_radar.ingestor.bybit import BybitParser, Parsed, subscribe_message
+from perp_radar.ingestor.parsing import Parsed
 
 log = structlog.get_logger()
 
@@ -24,7 +25,14 @@ class Socket(Protocol):
     async def recv(self) -> str: ...
 
 
+class Parser(Protocol):
+    def parse(self, raw: str, received_at: datetime) -> list[Parsed]: ...
+
+    def reset(self) -> None: ...
+
+
 Connect = Callable[[], AbstractAsyncContextManager[Socket]]
+Publish = Callable[[Parsed], Awaitable[None]]
 
 
 def websocket_connector(url: str) -> Connect:
@@ -44,24 +52,37 @@ def websocket_connector(url: str) -> Connect:
     return connect
 
 
-class BybitIngestor:
+def _ignore() -> None:
+    pass
+
+
+class StreamIngestor:
+    """Keeps one subscription alive and publishes whatever the parser makes of it."""
+
     def __init__(
         self,
         *,
-        symbols: Sequence[str],
+        exchange: str,
+        parser: Parser,
+        subscriptions: Sequence[str],
         connect: Connect,
-        publish: Callable[[Parsed], Awaitable[None]],
+        publish: Publish,
         delay: Callable[[int], float] = backoff_delay,
+        ping: str | None = None,
         ping_interval: float = 20.0,
         silence_timeout: float = 45.0,
+        on_disconnect: Callable[[], None] = _ignore,
     ) -> None:
-        self._symbols = list(symbols)
+        self._exchange = exchange
+        self._parser = parser
+        self._subscriptions = list(subscriptions)
         self._connect = connect
         self._publish = publish
         self._delay = delay
+        self._ping_message = ping
         self._ping_interval = ping_interval
         self._silence_timeout = silence_timeout
-        self._parser = BybitParser()
+        self._on_disconnect = on_disconnect
 
     async def run(self) -> None:
         """Runs until cancelled. Publishing errors are not retried and propagate."""
@@ -78,11 +99,9 @@ class BybitIngestor:
             try:
                 async with self._connect() as socket:
                     self._parser.reset()
-                    # bybit rejects a whole request over one unknown topic, so a mistyped
-                    # symbol must not share a request with the others
-                    for symbol in self._symbols:
-                        await socket.send(subscribe_message([symbol]))
-                    log.info("connected to bybit", symbols=self._symbols)
+                    for request in self._subscriptions:
+                        await socket.send(request)
+                    log.info("connected", exchange=self._exchange)
                     pinger = asyncio.create_task(self._ping(socket))
                     try:
                         while True:
@@ -93,14 +112,76 @@ class BybitIngestor:
                         pinger.cancel()
                         await asyncio.gather(pinger, return_exceptions=True)
             except _CONNECTION_ERRORS as error:
+                self._on_disconnect()
                 delay = self._delay(attempt)
-                log.warning("bybit connection lost", error=repr(error), retry_in=round(delay, 2))
+                log.warning(
+                    "connection lost",
+                    exchange=self._exchange,
+                    error=repr(error),
+                    retry_in=round(delay, 2),
+                )
                 attempt += 1
                 await asyncio.sleep(delay)
 
     async def _ping(self, socket: Socket) -> None:
+        if self._ping_message is None:
+            return
         # a broken connection is noticed and handled by the reading side
         with suppress(*_CONNECTION_ERRORS):
             while True:
                 await asyncio.sleep(self._ping_interval)
-                await socket.send(json.dumps({"op": "ping"}))
+                await socket.send(self._ping_message)
+
+
+class BybitIngestor(StreamIngestor):
+    def __init__(
+        self,
+        *,
+        symbols: Sequence[str],
+        connect: Connect,
+        publish: Publish,
+        parser: bybit.BybitParser | None = None,
+        delay: Callable[[int], float] = backoff_delay,
+        ping_interval: float = 20.0,
+        silence_timeout: float = 45.0,
+        on_disconnect: Callable[[], None] = _ignore,
+    ) -> None:
+        super().__init__(
+            exchange="bybit",
+            parser=parser or bybit.BybitParser(),
+            # bybit rejects a whole request over one unknown topic, so a mistyped
+            # symbol must not share a request with the others
+            subscriptions=[bybit.subscribe_message([symbol]) for symbol in symbols],
+            connect=connect,
+            publish=publish,
+            delay=delay,
+            ping=json.dumps({"op": "ping"}),
+            ping_interval=ping_interval,
+            silence_timeout=silence_timeout,
+            on_disconnect=on_disconnect,
+        )
+
+
+class BinanceIngestor(StreamIngestor):
+    def __init__(
+        self,
+        *,
+        symbols: Sequence[str],
+        parser: binance.BinanceParser,
+        connect: Connect,
+        publish: Publish,
+        delay: Callable[[int], float] = backoff_delay,
+        silence_timeout: float = 45.0,
+        on_disconnect: Callable[[], None] = _ignore,
+    ) -> None:
+        # no application ping: binance pings and the websocket library answers
+        super().__init__(
+            exchange="binance",
+            parser=parser,
+            subscriptions=[binance.subscribe_message(symbols)],
+            connect=connect,
+            publish=publish,
+            delay=delay,
+            silence_timeout=silence_timeout,
+            on_disconnect=on_disconnect,
+        )

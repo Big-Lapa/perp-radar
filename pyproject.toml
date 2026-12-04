@@ -8,6 +8,8 @@ dependencies = [
     "aiokafka>=0.15.0",
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "httpx>=0.29.0",
+    "prometheus-client>=0.26.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "sqlalchemy[asyncio]>=2.1.9",
@@ -47,11 +49,11 @@ plugins = ["pydantic.mypy"]
 module = ["aiokafka.*", "asyncpg.*"]
 ignore_missing_imports = true
 
-# tests assign to frozen models on purpose, build messages from **dicts and
-# compare Decimal fields with plain ints
+# tests assign to frozen models on purpose, build messages from **dicts,
+# compare Decimal fields with plain ints and keep annotations light
 [[tool.mypy.overrides]]
 module = "tests.*"
-disable_error_code = ["misc", "arg-type", "comparison-overlap"]
+disable_error_code = ["misc", "arg-type", "comparison-overlap", "var-annotated", "unused-ignore"]
 
 [dependency-groups]
 dev = [
