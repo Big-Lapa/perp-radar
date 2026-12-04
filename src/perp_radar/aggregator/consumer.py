@@ -1,13 +1,13 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 
 from aiokafka import TopicPartition
 
 from perp_radar import kafka
 from perp_radar.aggregator.bars import LiveState
 from perp_radar.aggregator.engine import Aggregator, BarStore, Source
-from perp_radar.events import DeadLetter, Exchange, Liquidation, Ticker, Trade
+from perp_radar.events import DeadLetter, Liquidation, Ticker, Trade
 
 Event = Trade | Ticker | Liquidation
 
@@ -61,22 +61,12 @@ def decode(message: Message, received_at: datetime) -> Event | DeadLetter:
         except ValueError as invalid:
             error = str(invalid)
     return DeadLetter(
-        exchange=_exchange_of(message.key),
+        exchange=kafka.exchange_of(message.key),
         stream=message.topic,
         payload=value.decode(errors="replace"),
         error=error,
         received_at=received_at,
     )
-
-
-def _exchange_of(key: bytes | None) -> Exchange | Literal["unknown"]:
-    match (key or b"").partition(b":")[0]:
-        case b"bybit":
-            return "bybit"
-        case b"binance":
-            return "binance"
-        case _:
-            return "unknown"
 
 
 def _now() -> datetime:

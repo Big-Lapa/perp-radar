@@ -8,22 +8,12 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Protocol
 
-import asyncpg
 from sqlalchemy import ColumnElement, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from perp_radar.api.timeframes import ORIGIN, Timeframe
-from perp_radar.db import symbol_state
-
-_CONNECT_TIMEOUT = 5
-_QUERY_TIMEOUT = 10
-# asyncpg lets some of its own errors and plain socket errors through unwrapped
-_DATABASE_ERRORS = (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
-
-
-class StoreUnavailable(Exception):
-    pass
+from perp_radar.db import CONNECT_ARGS, database_errors, symbol_state
+from perp_radar.db import StoreUnavailable as StoreUnavailable
 
 
 @dataclass(frozen=True)
@@ -165,7 +155,7 @@ class Queries:
             url,
             # a restarted postgres must not cost the first request after it
             pool_pre_ping=True,
-            connect_args={"timeout": _CONNECT_TIMEOUT, "command_timeout": _QUERY_TIMEOUT},
+            connect_args=CONNECT_ARGS,
         )
 
     async def close(self) -> None:
@@ -229,8 +219,5 @@ class Queries:
 
     @asynccontextmanager
     async def _connect(self) -> AsyncIterator[AsyncConnection]:
-        try:
-            async with self._engine.connect() as connection:
-                yield connection
-        except _DATABASE_ERRORS as error:
-            raise StoreUnavailable(repr(error)) from error
+        async with database_errors(), self._engine.connect() as connection:
+            yield connection

@@ -10,6 +10,8 @@ def configure_logging(level: str) -> None:
     logging.basicConfig(level=number, format="%(message)s", stream=sys.stdout)
     # otherwise every REST poll prints a plain text line
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # its debug lines carry request paths, and the telegram one holds the token
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.processors.add_log_level,

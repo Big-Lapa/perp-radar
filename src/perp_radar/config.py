@@ -1,7 +1,11 @@
+from decimal import Decimal
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+NonNegative = Annotated[Decimal, Field(ge=0)]
+Minutes = Annotated[int, Field(gt=0)]
 
 
 class Settings(BaseSettings):
@@ -31,6 +35,29 @@ class Settings(BaseSettings):
     stale_after_seconds: Annotated[float, Field(gt=0)] = 60
     log_level: str = "INFO"
 
+    alerts_poll_seconds: Annotated[float, Field(gt=0)] = 5
+    # older minutes are history, for example while the aggregator catches up
+    alerts_max_age_seconds: Annotated[float, Field(gt=0)] = 300
+    alert_basis_z: Annotated[float, Field(ge=0)] = 3
+    # fractions: 0.001 is 0.1%
+    alert_basis_min: NonNegative = Decimal("0.001")
+    alert_funding: NonNegative = Decimal("0.0005")
+    alert_oi_change: NonNegative = Decimal("0.03")
+    alert_liquidation_ratio: NonNegative = Decimal("5")
+    alert_liquidation_min_usd: NonNegative = Decimal("1000000")
+    alert_liquidation_min_usd_by_symbol: Annotated[dict[str, NonNegative], NoDecode] = {}
+    alert_basis_cooldown_minutes: Minutes = 60
+    alert_funding_cooldown_minutes: Minutes = 480
+    alert_liquidation_cooldown_minutes: Minutes = 30
+    alert_oi_cooldown_minutes: Minutes = 60
+    alerts_metrics_port: int = 9103
+
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = None
+    telegram_api_url: str = "https://api.telegram.org"
+    telegram_max_age_seconds: Annotated[float, Field(gt=0)] = 3600
+    notifier_metrics_port: int = 9104
+
     @field_validator("symbols", mode="before")
     @classmethod
     def split_symbols(cls, value: object) -> object:
@@ -38,3 +65,17 @@ class Settings(BaseSettings):
             return value
         symbols = (part.strip().upper() for part in value.split(","))
         return list(dict.fromkeys(s for s in symbols if s))
+
+    @field_validator("alert_liquidation_min_usd_by_symbol", mode="before")
+    @classmethod
+    def split_amounts(cls, value: object) -> object:
+        """Reads `BTCUSDT=5000000,SOLUSDT=250000`."""
+        if not isinstance(value, str):
+            return value
+        amounts = {}
+        for part in filter(None, (p.strip() for p in value.split(","))):
+            symbol, separator, amount = part.partition("=")
+            if not separator:
+                raise ValueError(f"expected SYMBOL=amount, got {part!r}")
+            amounts[symbol.strip().upper()] = amount.strip()
+        return amounts
