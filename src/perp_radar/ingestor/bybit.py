@@ -3,25 +3,22 @@
 import json
 from collections import Counter
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from datetime import datetime
 from typing import Any, Literal
 
 import structlog
-from pydantic import TypeAdapter
 
-from perp_radar.events import (
-    DeadLetter,
-    Liquidation,
-    NonNegativeDecimal,
-    PositiveDecimal,
-    Ticker,
-    Trade,
+from perp_radar.events import DeadLetter, Liquidation, Ticker, Trade
+from perp_radar.ingestor.parsing import (
+    BAD_DATA,
+    Parsed,
+    from_ms,
+    to_decimal,
+    to_non_negative,
+    to_positive,
 )
 
 log = structlog.get_logger()
-
-Parsed = Trade | Ticker | Liquidation | DeadLetter
 
 STREAMS = ("publicTrade", "tickers", "allLiquidation")
 
@@ -29,27 +26,13 @@ _TAKER_SIDES: dict[str, Literal["buy", "sell"]] = {"Buy": "buy", "Sell": "sell"}
 # bybit reports the side of the position, not of the closing order
 _POSITION_SIDES: dict[str, Literal["long", "short"]] = {"Buy": "long", "Sell": "short"}
 
-# anything a malformed payload can raise; pydantic errors are ValueErrors
-_BAD_DATA = (KeyError, TypeError, ValueError, OverflowError)
-
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-
-
-def _from_ms(value: Any) -> datetime:
-    return _EPOCH + timedelta(milliseconds=int(value))
-
-
-_positive = TypeAdapter(PositiveDecimal).validate_python
-_non_negative = TypeAdapter(NonNegativeDecimal).validate_python
-_decimal = TypeAdapter(Decimal).validate_python
-
 _TICKER_FIELDS: dict[str, tuple[str, Callable[[Any], object]]] = {
-    "markPrice": ("mark_price", _positive),
-    "indexPrice": ("index_price", _positive),
-    "lastPrice": ("last_price", _positive),
-    "fundingRate": ("funding_rate", _decimal),
-    "nextFundingTime": ("next_funding_time", _from_ms),
-    "openInterest": ("open_interest", _non_negative),
+    "markPrice": ("mark_price", to_positive),
+    "indexPrice": ("index_price", to_positive),
+    "lastPrice": ("last_price", to_positive),
+    "fundingRate": ("funding_rate", to_decimal),
+    "nextFundingTime": ("next_funding_time", from_ms),
+    "openInterest": ("open_interest", to_non_negative),
 }
 
 
@@ -107,14 +90,14 @@ class BybitParser:
                 build = self._ticker
             else:
                 return [dead(topic, "unknown topic")]
-        except _BAD_DATA as error:
+        except BAD_DATA as error:
             return [dead(topic, repr(error))]
 
         parsed: list[Parsed] = []
         for entry in entries:
             try:
                 event = build(entry, received_at)
-            except _BAD_DATA as error:
+            except BAD_DATA as error:
                 parsed.append(dead(topic, repr(error)))
             else:
                 if event is not None:
@@ -125,7 +108,7 @@ class BybitParser:
         return Trade(
             exchange="bybit",
             symbol=entry["s"],
-            event_time=_from_ms(entry["T"]),
+            event_time=from_ms(entry["T"]),
             received_at=received_at,
             event_id=f"bybit:{entry['s']}:trade:{entry['i']}",
             price=entry["p"],
@@ -144,7 +127,7 @@ class BybitParser:
             liquidation = Liquidation(
                 exchange="bybit",
                 symbol=entry["s"],
-                event_time=_from_ms(entry["T"]),
+                event_time=from_ms(entry["T"]),
                 received_at=received_at,
                 event_id=f"{base}:{seen[base]}",
                 side=side,
@@ -180,7 +163,7 @@ class BybitParser:
                 {
                     "exchange": "bybit",
                     "symbol": symbol,
-                    "event_time": _from_ms(timestamp),
+                    "event_time": from_ms(timestamp),
                     "received_at": received_at,
                     "event_id": f"bybit:{symbol}:ticker:{timestamp}:{sequence}",
                     **state,
