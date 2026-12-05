@@ -83,12 +83,12 @@ class Kafka:
     def __init__(self, address: str) -> None:
         self.address = address
 
-    def create_topics(self) -> None:
+    def create_topics(self, partitions: int) -> None:
         async def create() -> None:
             admin = AIOKafkaAdminClient(bootstrap_servers=self.address)
             await admin.start()
             try:
-                await admin.create_topics([NewTopic(name, 3, 1) for name in TOPICS])
+                await admin.create_topics([NewTopic(name, partitions, 1) for name in TOPICS])
             finally:
                 await admin.close()
 
@@ -125,7 +125,7 @@ class Kafka:
 
 
 @contextmanager
-def broker() -> Iterator[Kafka]:
+def broker(partitions: int = 3) -> Iterator[Kafka]:
     port = free_port()
     # the same image as in docker compose, configured for a single node
     environment = {
@@ -149,7 +149,7 @@ def broker() -> Iterator[Kafka]:
     container.waiting_for(LogMessageWaitStrategy("Kafka Server started"))
     with container:
         cluster = Kafka(f"127.0.0.1:{port}")
-        cluster.create_topics()
+        cluster.create_topics(partitions)
         yield cluster
 
 
