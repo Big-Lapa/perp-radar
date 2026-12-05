@@ -68,10 +68,13 @@ The notifier needs a Telegram bot and does not start without one, see
 | Aggregating a recorded backlog of 1 million events | 42.8 s, 23 000 events/s |
 | The same events as they arrived live | 19 min, about 860 events/s |
 | Events lost or counted twice in that run | none |
+| 2, 3 and 6 aggregators instead of one, same backlog | x1.5, x1.7, x1.9; six uneven symbols allow x1.7, x1.85, x2.4 |
 | 4h candles over 30 days, 4.3 million bars in the table | 668 ms before tuning, 56 ms after |
-| Tests | 547 unit and functional, 6 end-to-end, about 90% line coverage |
+| Tests | 569 unit and functional, 7 end-to-end, about 90% line coverage |
 
-One aggregator process on a desktop (Ryzen 5 7500F, Docker Desktop on Windows).
+Measured on a desktop (Ryzen 5 7500F, Docker Desktop on Windows). The first three
+rows are one aggregator next to the running stack; the comparison of several was made
+with everything else closed, where one process alone does 42 000 events/s.
 Method, profile and how to repeat it: [docs/load-test.md](docs/load-test.md).
 
 ## Known limits

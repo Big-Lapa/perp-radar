@@ -1,7 +1,7 @@
 # Load test
 
-How fast does one aggregator get through a backlog, and does it lose or double
-anything on the way?
+How fast do the aggregators get through a backlog, what does a second or a sixth
+process add, and is anything lost or doubled on the way?
 
 ## Method
 
@@ -9,9 +9,11 @@ anything on the way?
    `md.liquidations` to a JSONL file. It uses no consumer group and keeps the
    order of every partition.
 2. `tools/replay.py` starts an empty Kafka and PostgreSQL in containers, loads the
-   whole file into topics with 6 partitions, and only then starts the aggregator
-   as its own process. Nothing else is being produced while it is measured.
-3. The committed offsets of the group are sampled every second until the lag is 0.
+   whole file into topics with 6 partitions, creates the tables, and only then
+   starts the aggregators, each as its own process. The broker waits 10 s before
+   it shares out the partitions, so all of them begin together. A run where one
+   joined late or got nothing is reported as failed.
+3. The committed offsets of the group are sampled until the lag is 0.
 4. The result is checked: trade count, volume and liquidated USD in `bars_1m`,
    plus whatever went to `md.dlq`, must equal the sums over the file.
 
@@ -39,7 +41,11 @@ These are numbers of a desktop with Docker's network between the process and its
 servers. They are good for comparing one version of the code with another, not as
 a capacity figure for a Linux host.
 
-## Results
+## One aggregator
+
+These runs and the profile below came before `replay` could start several
+processes: the aggregator created the tables itself, joined the group at once and
+the lag was sampled every second.
 
 | Run | Seconds | Events/s overall | Events/s from the first commit on |
 |---|---|---|---|
@@ -94,8 +100,60 @@ Not done here, so that these numbers describe the code as it is:
 - Parsing is the next largest cost. It could be made cheaper only by validating
   less, which needs a reason beyond speed.
 
-A single process was measured. The topics have 6 partitions, so up to 6
-aggregators could share the work, but how much faster that is was not measured.
+## Several aggregators
+
+The same recording with 1, 2, 3 and 6 processes, seven runs of each, taking turns
+so that a busy moment of the machine does not land on one of them. Unlike above,
+the ingestors, the compose containers and the browser were closed.
+
+Events/s from the first commit on:
+
+| Aggregators | Median | Slowest | Fastest | Speedup | Best the keys allow |
+|---|---|---|---|---|---|
+| 1 | 42 282 | 38 169 | 43 579 | x1.00 | x1.00 |
+| 2 | 64 390 | 52 802 | 68 906 | x1.52 | x1.70 |
+| 3 | 71 795 | 55 782 | 75 028 | x1.70 | x1.85 |
+| 6 | 78 852 | 74 265 | 86 523 | x1.86 | x2.43 |
+
+All 28 runs ended with 125 bars, no dead letters and sums equal to the recording.
+
+Counted from the start of the processes, the 10 s wait included, the medians are
+28 231, 36 571, 38 835 and 39 628 events/s.
+
+### Why six processes are not six times faster
+
+Events are spread by symbol, there are only six of them, and they are far from
+equally busy:
+
+| Partition | Share of the events | Symbols |
+|---|---|---|
+| 0 | 39.0% | Binance SOL, Bybit BTC |
+| 1 | 15.2% | Binance ETH |
+| 2 | 4.7% | Bybit SOL |
+| 3, 4 | none | |
+| 5 | 41.1% | Binance BTC, Bybit ETH |
+
+A process gets the same partition numbers of all three topics, and the backlog is
+not gone before the busiest one is through. With six processes two have nothing
+but empty partitions and one still has 41.1% of the work, which gives the last
+column. More symbols would spread better; a symbol itself cannot be split,
+because one process has to see all of a bar.
+
+The measurement stays below that limit, furthest with six processes. Kafka,
+PostgreSQL and the aggregators share six cores here, but the runs with several
+processes were not profiled, so how much each of these costs is not known.
+
+### How steady these numbers are
+
+Six of the seven runs of one process lie between 42 000 and 43 600, the seventh
+is 10% lower, and two and three processes vary more. An earlier series with a
+browser open gave one process anything from 27 000 to 42 000 and was thrown away.
+The speed of a single thread also depends on the core Windows puts it on. Read
+the speedups as good to about one decimal.
+
+The single process is much faster here than in the runs above (42 000 against
+24 000 events/s). The ingestors, the containers and the browser were no longer
+competing with it, but which of them mattered was not measured.
 
 ## Repeating it
 
@@ -104,14 +162,14 @@ while (the topics keep three days):
 
 ```
 uv run python -m tools.record --since 2026-01-15T12:00:00+00:00
-uv run python -m tools.replay data/recordings/<file>.jsonl
+uv run python -m tools.replay data/recordings/<file>.jsonl --aggregators 3
 ```
 
 `record` prints the time span and the longest pause, which shows whether an
 ingestor was down inside the window. `--events` changes the size.
 
-For a profile, while `replay` is running, find the interpreter of the aggregator
-and attach to it (PowerShell):
+For a profile, while `replay` is running with one aggregator, find the
+interpreter of that process and attach to it (PowerShell):
 
 ```
 $aggregator = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
