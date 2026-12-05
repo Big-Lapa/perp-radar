@@ -2,16 +2,29 @@
 
 [![CI](https://github.com/Big-Lapa/perp-radar/actions/workflows/ci.yml/badge.svg)](https://github.com/Big-Lapa/perp-radar/actions/workflows/ci.yml)
 
-Real-time market state for perpetual futures on Bybit and Binance.
+Real-time market state for perpetual futures on Bybit and Binance: minute bars,
+basis (mark vs index), funding, open interest and liquidations per symbol, served
+over a REST API, with alerts to Telegram.
 
-Exchange streams go to Kafka. A consumer builds minute bars and a per-symbol
-state in PostgreSQL: price, basis (mark vs index), funding, open interest and
-liquidations. A REST API serves the state and a screener, and alert rules send
-messages to Telegram.
+```mermaid
+flowchart LR
+    BY[Bybit WS + REST] --> ING[ingestors]
+    BN[Binance WS + REST] --> ING
+    ING -->|trades, tickers, liquidations| K[(Kafka)]
+    K --> AGG[aggregator]
+    AGG -->|bars, symbol state| PG[(PostgreSQL)]
+    AGG -->|bad and late events| DLQ[md.dlq]
+    PG --> API[REST API]
+    PG --> AL[alerts]
+    AL -->|alert + outbox row| PG
+    PG -->|Debezium| T[(alerts topic)]
+    T --> TG[Telegram notifier]
+```
 
-Work in progress. See [docs/PLAN.md](docs/PLAN.md) for the architecture and stages.
+## Quick start
 
-## Running
+Needs Docker and [uv](https://docs.astral.sh/uv/). The defaults work without a
+`.env`; [.env.example](.env.example) lists every setting.
 
 ```
 docker compose up -d
@@ -23,85 +36,43 @@ uv run python -m perp_radar.alerts
 uv run python -m perp_radar.notifier
 ```
 
-Metrics: http://127.0.0.1:9101/metrics (Bybit ingestor), 9102 (Binance
-ingestor), 9103 (alerts) and 9104 (notifier).
+Each service runs in its own terminal. The API is on http://127.0.0.1:8000/docs.
+The notifier needs a Telegram bot and does not start without one, see
+[docs/operations.md](docs/operations.md#alerts).
 
-The aggregator waits out a PostgreSQL restart: it goes back to the last
-committed Kafka offsets and reads again, without counting anything twice.
+## Design decisions
 
-## API
+- **Bars are overwritten, never incremented.** The aggregator keeps the open
+  minute in memory, writes the whole bar and only then commits Kafka offsets.
+  Every bar remembers the last offset it counted from each stream, so reading a
+  topic again after a crash changes nothing.
+- **A database outage is waited out.** On an error the aggregator drops what is
+  in memory, rewinds to the committed offsets and reads again. There is no second
+  buffer that could disagree with Kafka.
+- **A bad event never blocks a partition.** Records that cannot be parsed, and
+  events more than an hour behind their stream, go to `md.dlq` with the reason.
+- **Alerts go through a transactional outbox.** The alert and the message to
+  publish are written in one transaction and Debezium reads the second from the
+  database log, so nothing is sent that was not saved, and a restart of any
+  service in between loses nothing.
+- **PostgreSQL before another database.** Minute bars are partitioned by day, and
+  a covering primary key answers the candles query from the index. Measured
+  before changing: [docs/performance.md](docs/performance.md).
+- **Rules and aggregation are pure code.** Parsing, bars and alert rules do no
+  I/O, so most tests need neither Kafka nor a database.
 
-Listens on http://127.0.0.1:8000, without authentication. Interactive docs are at
-`/docs`.
+## Numbers
 
-| Request | Answer |
+| What | Result |
 |---|---|
-| `GET /symbols/{exchange}/{symbol}/state` | latest snapshot of a symbol |
-| `GET /symbols/{exchange}/{symbol}/bars?tf=1m\|1h\|4h&from=&to=` | candles, at most 5000 per request |
-| `GET /screener?sort=basis_z\|funding\|oi_change\|liq_1h&order=abs\|desc\|asc&limit=&exchange=` | symbols ranked by a metric |
-| `GET /health` | 503 only when the database is unreachable; reports the age of the data |
-| `GET /metrics` | Prometheus metrics |
+| Aggregating a recorded backlog of 1 million events | 42.8 s, 23 000 events/s |
+| The same events as they arrived live | 19 min, about 860 events/s |
+| Events lost or counted twice in that run | none |
+| 4h candles over 30 days, 4.3 million bars in the table | 668 ms before tuning, 56 ms after |
+| Tests | 547 unit and functional, 6 end-to-end, about 90% line coverage |
 
-Prices and sizes are strings, so nothing is rounded on the way. A candle carries
-`minutes`, the number of one minute bars behind it: fewer than expected means the
-interval is still running or has a hole. A snapshot older than a minute is marked
-`stale` and left out of the screener unless `include_stale=true`.
-
-How the candles query was measured and tuned: [docs/performance.md](docs/performance.md).
-
-## Alerts
-
-| Rule | Fires when | Quiet for |
-|---|---|---|
-| basis | z-score over 24h at least 3 and basis at least 0.1%, either sign | 1h |
-| funding | rate at least 0.05% per funding interval, either sign | 8h |
-| liquidations | last 5m at least 5x the 24h average and at least $1M | 30m |
-| open interest | changed by 3% or more in 15m | 1h |
-
-All numbers are settings, see [.env.example](.env.example). The quiet time is per
-rule and symbol. Only minutes that closed less than 5 minutes ago are judged.
-
-An alert and its outbox row are written in one transaction. Debezium publishes
-the row to the `alerts` topic and the notifier sends it to Telegram, at least
-once: a rare duplicate is possible, an alert older than an hour is not sent.
-For Telegram set `TELEGRAM_BOT_TOKEN` (from @BotFather) and `TELEGRAM_CHAT_ID`
-in `.env`.
-
-PostgreSQL keeps at most 1 GB of log for Debezium. If Kafka Connect stays down
-longer than that, the replication slot is lost along with the unpublished
-alerts. To recreate it:
-
-```
-curl.exe -X DELETE http://127.0.0.1:8083/connectors/perp-radar-outbox
-docker compose exec postgres psql -U perp_radar -c "SELECT pg_drop_replication_slot('perp_radar_outbox')"
-docker compose up -d connect-init
-```
-
-The same first command followed by the last one applies a changed connector config.
-
-## Checks
-
-```
-uv run ruff check
-uv run ruff format --check
-uv run mypy
-uv run pytest --cov
-uv run pytest -m e2e
-```
-
-Tests of the SQL and of the API over it use the compose Postgres and are skipped
-without it. CI sets `REQUIRE_POSTGRES=1`, which turns that skip into a failure.
-`--cov` fails below 85% coverage.
-
-The end-to-end tests need only Docker: they start their own Kafka and PostgreSQL,
-run the aggregator against them and restart the database under it. A plain
-`pytest` leaves them out.
-
-GitHub Actions runs all of this on every pull request.
-[.gitlab-ci.yml](.gitlab-ci.yml) has the same Python steps except the end-to-end
-tests, which there would need Docker-in-Docker on a privileged runner. Its
-commands were tried locally in the same image, the file has not run on GitLab
-itself.
+One aggregator process on a desktop (Ryzen 5 7500F, Docker Desktop on Windows).
+Method, profile and how to repeat it: [docs/load-test.md](docs/load-test.md).
 
 ## Known limits
 
@@ -111,5 +82,17 @@ itself.
 - Gaps in the data are logged and counted, not filled.
 - The funding rule compares the rate per interval, so symbols settling every 4h
   or 1h are underrated.
+- Delivery to Telegram is at least once: a rare duplicate is possible.
+- The API has no authentication and listens on localhost only.
+- One Kafka broker and one PostgreSQL instance: this is a local setup, not a
+  highly available one.
+
+## More
+
+- [docs/operations.md](docs/operations.md): API, alert rules, metrics, recovery
+  and checks
+- [docs/load-test.md](docs/load-test.md): throughput of the aggregator
+- [docs/performance.md](docs/performance.md): query tuning
+- [docs/PLAN.md](docs/PLAN.md): architecture, data model and stages
 
 Stack: Python 3.12, asyncio, Kafka, PostgreSQL, FastAPI, SQLAlchemy, Debezium, Docker.
