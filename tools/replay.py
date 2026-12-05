@@ -1,9 +1,9 @@
 """Plays a recording into an empty environment and measures how fast it is aggregated.
 
-    uv run python -m tools.replay data/recordings/<file>.jsonl
+    uv run python -m tools.replay data/recordings/<file>.jsonl --aggregators 3
 
 Needs Docker: Kafka and PostgreSQL are started for the run and removed after it.
-The whole file is loaded first, so the aggregator is the only thing being measured.
+The whole file is loaded first, so nothing but the aggregators is being measured.
 """
 
 import argparse
@@ -11,7 +11,8 @@ import asyncio
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,7 @@ from aiokafka.errors import KafkaError
 from perp_radar import kafka
 from perp_radar.aggregator.__main__ import GROUP
 from perp_radar.aggregator.consumer import TOPICS
+from perp_radar.db import upgrade
 from perp_radar.events import DeadLetter
 from tests.e2e.stack import Aggregator, Postgres, aggregator, broker, postgres
 from tools.loadtest import (
@@ -30,11 +32,14 @@ from tools.loadtest import (
     Sample,
     Summary,
     Totals,
+    assigned_counts,
     consumer_lag,
     dead_totals,
     from_line,
+    group_problems,
     problems,
     recorded_totals,
+    speedup_ceiling,
     summarize,
 )
 from tools.record import partitions_of
@@ -42,7 +47,10 @@ from tools.record import partitions_of
 # as in docker compose
 _PARTITIONS = 6
 _CHUNK = 10_000
-_INTERVAL = 1.0
+# a run with several aggregators takes seconds, a coarser step would show in its speed
+_INTERVAL = 0.25
+# processes started together join within this, so none of them gets a head start
+_REBALANCE_DELAY = 10.0
 
 _STORED = """
 SELECT
@@ -62,6 +70,10 @@ class Report:
     dead: Totals
     dead_letters: int
     bars: int
+    # partitions held by each aggregator
+    assigned: list[int]
+    # the speedup over one aggregator that the spread of the keys allows
+    ceiling: float
     problems: list[str]
 
 
@@ -98,37 +110,43 @@ async def _committed(admin: AIOKafkaAdminClient) -> dict[tuple[str, int], int]:
     return {(p.topic, p.partition): at.offset for p, at in offsets.items() if at.offset >= 0}
 
 
+async def _ends(bootstrap: str) -> dict[tuple[str, int], int]:
+    consumer = AIOKafkaConsumer(bootstrap_servers=bootstrap)
+    await consumer.start()
+    try:
+        partitions = await partitions_of(bootstrap, TOPICS)
+        ends = await consumer.end_offsets(partitions)
+        return {(p.topic, p.partition): n for p, n in ends.items()}
+    finally:
+        await consumer.stop()
+
+
 async def _drain(
     bootstrap: str,
+    ends: Mapping[tuple[str, int], int],
     total: int,
     start: Callable[[], float],
-    service: Aggregator,
+    services: Sequence[Aggregator],
     limit: float,
     progress: Callable[[Sample], None],
 ) -> list[Sample]:
-    consumer = AIOKafkaConsumer(bootstrap_servers=bootstrap)
     admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
-    await consumer.start()
     await admin.start()
     try:
-        partitions = await partitions_of(bootstrap, TOPICS)
-        ends = {
-            (p.topic, p.partition): n for p, n in (await consumer.end_offsets(partitions)).items()
-        }
         samples = [Sample(0, total)]
         while samples[-1].lag:
             await asyncio.sleep(_INTERVAL)
             lag = consumer_lag(ends, await _committed(admin))
             samples.append(Sample(start(), lag))
             progress(samples[-1])
-            if not service.alive:
-                raise RuntimeError(f"the aggregator stopped:\n{service.output()[-4000:]}")
+            for service in services:
+                if not service.alive:
+                    raise RuntimeError(f"an aggregator stopped:\n{service.output()[-4000:]}")
             if samples[-1].seconds > limit:
                 break
         return samples
     finally:
         await admin.close()
-        await consumer.stop()
 
 
 async def _dead_letters(bootstrap: str) -> list[DeadLetter]:
@@ -161,31 +179,48 @@ def replay(
     path: Path,
     folder: Path,
     *,
+    aggregators: int = 1,
     timeout: float = 3600,
     progress: Callable[[Sample], None] = lambda sample: None,
 ) -> Report:
-    """Runs one recording through the aggregator. Its log is left in `folder`."""
+    """Runs one recording through the aggregators. Their logs are left in `folder`."""
+    if not 1 <= aggregators <= _PARTITIONS:
+        raise ValueError(f"aggregators must be between 1 and {_PARTITIONS}, not {aggregators}")
     expected = recorded_totals(_records(path))
-    with broker(_PARTITIONS) as cluster, postgres() as database:
+    with (
+        broker(_PARTITIONS, rebalance_delay=_REBALANCE_DELAY) as cluster,
+        postgres() as database,
+    ):
         total = asyncio.run(_load(cluster.address, path))
         if not total:
             raise ValueError(f"{path} holds no events")
-        began = time.monotonic()
-        with aggregator(cluster, database, folder) as service:
+        ends = asyncio.run(_ends(cluster.address))
+        # done once up front, or several processes would be creating the tables at once
+        upgrade(database.url)
+        with ExitStack() as running:
+            began = time.monotonic()
+            services = []
+            for number in range(1, aggregators + 1):
+                own = folder / f"aggregator-{number}"
+                own.mkdir(exist_ok=True)
+                services.append(running.enter_context(aggregator(cluster, database, own)))
             samples = asyncio.run(
                 _drain(
                     cluster.address,
+                    ends,
                     total,
                     lambda: time.monotonic() - began,
-                    service,
+                    services,
                     timeout,
                     progress,
                 )
             )
+            assigned = [assigned_counts(service.output()) for service in services]
         summary = summarize(total, samples)
         bars, stored = _stored(database)
         letters = asyncio.run(_dead_letters(cluster.address))
     dead = dead_totals(letters)
+    sizes = [sum(ends.get((topic, n), 0) for topic in TOPICS) for n in range(_PARTITIONS)]
     return Report(
         summary=summary,
         expected=expected,
@@ -193,13 +228,16 @@ def replay(
         dead=dead,
         dead_letters=len(letters),
         bars=bars,
-        problems=problems(expected, stored, dead),
+        assigned=[counts[-1] if counts else 0 for counts in assigned],
+        ceiling=speedup_ceiling(sizes, aggregators),
+        problems=problems(expected, stored, dead)
+        + group_problems(assigned, len(TOPICS) * _PARTITIONS),
     )
 
 
 def _print(report: Report) -> None:
     summary = report.summary
-    print(f"{summary.total} events in {summary.seconds:.1f} s, start of the process included")
+    print(f"{summary.total} events in {summary.seconds:.1f} s, from the start of the processes")
     print(f"{summary.events_per_second:,.0f} events/s overall")
     if summary.steady_events_per_second is not None:
         print(f"{summary.steady_events_per_second:,.0f} events/s from the first commit on")
@@ -207,8 +245,12 @@ def _print(report: Report) -> None:
         f"{report.bars} bars, {report.stored.trades} trades stored, "
         f"{report.dead_letters} dead letters"
     )
+    print(
+        f"partitions per aggregator: {report.assigned}, "
+        f"the keys allow x{report.ceiling:.2f} over one"
+    )
     for problem in report.problems:
-        print("mismatch:", problem)
+        print("problem:", problem)
     if not report.problems:
         print("trades, volume and liquidations match the recording")
 
@@ -216,12 +258,15 @@ def _print(report: Report) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("recording", type=Path)
+    parser.add_argument(
+        "--aggregators", type=int, default=1, choices=range(1, _PARTITIONS + 1), help="processes"
+    )
     parser.add_argument("--timeout", type=float, default=3600, help="seconds")
     parser.add_argument("--folder", type=Path, help="where to leave the log of the aggregator")
     arguments = parser.parse_args()
     folder = arguments.folder or Path(tempfile.mkdtemp(prefix=f"replay-{datetime.now():%H%M%S}-"))
     folder.mkdir(parents=True, exist_ok=True)
-    print(f"aggregator log: {folder / 'aggregator.log'}")
+    print(f"aggregator logs: {folder}")
 
     def progress(sample: Sample) -> None:
         print(f"{sample.seconds:7.1f} s  lag {sample.lag}", flush=True)
@@ -229,6 +274,7 @@ def main() -> int:
     report = replay(
         arguments.recording.resolve(),
         folder.resolve(),
+        aggregators=arguments.aggregators,
         timeout=arguments.timeout,
         progress=progress,
     )

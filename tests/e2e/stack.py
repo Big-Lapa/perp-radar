@@ -125,7 +125,7 @@ class Kafka:
 
 
 @contextmanager
-def broker(partitions: int = 3) -> Iterator[Kafka]:
+def broker(partitions: int = 3, *, rebalance_delay: float = 0) -> Iterator[Kafka]:
     port = free_port()
     # the same image as in docker compose, configured for a single node
     environment = {
@@ -141,7 +141,8 @@ def broker(partitions: int = 3) -> Iterator[Kafka]:
         "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
         "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
         "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR": "1",
-        "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
+        # how long a new group waits for more members before it shares out partitions
+        "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": str(round(rebalance_delay * 1000)),
     }
     container = DockerContainer("apache/kafka:4.3.0").with_bind_ports(9092, port)
     for name, value in environment.items():
