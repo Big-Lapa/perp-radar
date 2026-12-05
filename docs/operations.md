@@ -8,6 +8,11 @@ ingestor), 9103 (alerts) and 9104 (notifier).
 The aggregator waits out a PostgreSQL restart: it goes back to the last
 committed Kafka offsets and reads again, without counting anything twice.
 
+Several aggregators can run side by side, up to one per partition. Each gets the
+same partition numbers of all three market data topics, so those topics must keep
+equal partition counts. Aggregators of a version that shared partitions
+differently cannot join the same group: stop them all before upgrading.
+
 ## API
 
 Listens on http://127.0.0.1:8000, without authentication. Interactive docs are at

@@ -94,8 +94,8 @@ Not done here, so that these numbers describe the code as it is:
 - Parsing is the next largest cost. It could be made cheaper only by validating
   less, which needs a reason beyond speed.
 
-A single process was measured. The topics have 6 partitions, so more aggregators
-could share the work, but that was not tried.
+A single process was measured. The topics have 6 partitions, so up to 6
+aggregators could share the work, but how much faster that is was not measured.
 
 ## Repeating it
 

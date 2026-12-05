@@ -5,6 +5,7 @@ from datetime import timedelta
 
 import structlog
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener, TopicPartition
+from aiokafka.coordinator.assignors.range import RangePartitionAssignor
 
 from perp_radar.aggregator.consumer import TOPICS, AggregatorService
 from perp_radar.aggregator.engine import Aggregator
@@ -38,6 +39,9 @@ async def run(settings: Settings) -> None:
         enable_auto_commit=False,
         auto_offset_reset="earliest",
         max_poll_records=5000,
+        # gives one process the same partition number of every topic, and so all streams
+        # of a symbol; the default spreads them out and processes overwrite each other's bars
+        partition_assignment_strategy=[RangePartitionAssignor],
     )
     producer = AIOKafkaProducer(
         bootstrap_servers=settings.kafka_bootstrap_servers, acks="all", enable_idempotence=True
