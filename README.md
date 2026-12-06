@@ -69,8 +69,9 @@ The notifier needs a Telegram bot and does not start without one, see
 | The same events as they arrived live | 19 min, about 860 events/s |
 | Events lost or counted twice in that run | none |
 | 2, 3 and 6 aggregators instead of one, same backlog | x1.5, x1.7, x1.9; six uneven symbols allow x1.7, x1.85, x2.4 |
+| The whole stack in containers on a server of 2, 4 and 8 vCPU | 51 000, 78 000 and 84 000 events/s; 2 vCPU is already 59 times the live rate |
 | 4h candles over 30 days, 4.3 million bars in the table | 668 ms before tuning, 56 ms after |
-| Tests | 569 unit and functional, 7 end-to-end, about 90% line coverage |
+| Tests | 589 unit and functional, 10 end-to-end, about 90% line coverage |
 
 Measured on a desktop (Ryzen 5 7500F, Docker Desktop on Windows). The first three
 rows are one aggregator next to the running stack; the comparison of several was made
