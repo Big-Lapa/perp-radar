@@ -1,2 +1,3 @@
 # runs inside a linux container
 *.sh text eol=lf
+Dockerfile text eol=lf
