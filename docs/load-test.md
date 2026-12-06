@@ -13,6 +13,7 @@ process add, and is anything lost or doubled on the way?
    starts the aggregators, each as its own process. The broker waits 10 s before
    it shares out the partitions, so all of them begin together. A run where one
    joined late or got nothing is reported as failed.
+   With `--server` all of it runs in containers with limits, see below.
 3. The committed offsets of the group are sampled until the lag is 0.
 4. The result is checked: trade count, volume and liquidated USD in `bars_1m`,
    plus whatever went to `md.dlq`, must equal the sums over the file.
@@ -155,6 +156,60 @@ The single process is much faster here than in the runs above (42 000 against
 24 000 events/s). The ingestors, the containers and the browser were no longer
 competing with it, but which of them mattered was not measured.
 
+## On a small server
+
+The runs above use the whole desktop. To see what a server of a given size does,
+`replay --server N` puts everything in containers on a private Docker network and
+holds each to its share of N vCPU (a vCPU here is a thread of the processor, as in
+most clouds). Kafka gets a quarter, PostgreSQL a quarter, and the other half goes
+to aggregators of one CPU each. Memory is the same on every size, so that it never
+decides the result: Kafka 1.5 GB with a 1 GB heap, PostgreSQL 1 GB, 512 MB per
+aggregator. The aggregator image is built from the `Dockerfile` in the repository.
+
+Seven runs of each size, taking turns, with the ingestors, the other compose
+containers and the browser closed. Events/s from the first commit on:
+
+| Server | Aggregators | Median | Slowest | Fastest | Speedup | Best the keys allow |
+|---|---|---|---|---|---|---|
+| 2 vCPU | 1 | 51 088 | 50 672 | 52 494 | x1.00 | x1.00 |
+| 4 vCPU | 2 | 77 851 | 73 393 | 85 248 | x1.52 | x1.70 |
+| 8 vCPU | 4 | 83 652 | 72 384 | 88 373 | x1.64 | x1.85 |
+
+All 21 runs ended with 125 bars, no dead letters and sums equal to the recording.
+Counted from the start of the containers, the 10 s wait included, the medians are
+31 778, 40 429 and 41 105 events/s.
+
+Share of its own limit that each kind of container used between the first commit
+and the end, median of the runs (the aggregators averaged):
+
+| Server | Kafka | PostgreSQL | Aggregator |
+|---|---|---|---|
+| 2 vCPU | 15% of 0.5 | 9% of 0.5 | 85% of 1 |
+| 4 vCPU | 10% of 1 | 6% of 1 | 66% of 1 |
+| 8 vCPU | 6% of 2 | 3% of 2 | 36% of 1 |
+
+What it says:
+
+- The smallest server already takes the recording at about 59 times the rate it
+  arrived at, and the one aggregator is what is busy there. Kafka and PostgreSQL
+  use about a tenth of a CPU or less each.
+- A bigger server buys less than its size suggests. The aggregators are not the
+  limit any more: the symbols cannot be split, and one process still has the
+  busiest partitions. At 8 vCPU two of the four aggregators have little to do,
+  which is why their average is 36%. The ceiling of x1.85 is the same as with
+  three processes on the desktop.
+- The measured speedup is 89% of that ceiling on both bigger sizes.
+
+Things to keep in mind. The limit is a quota of CPU time, not a reservation of
+cores, so the rest of the desktop still competes for the processor and for the
+Docker virtual machine. Docker Desktop puts a network layer between the host and
+the containers; it carries only loading the file and sampling the lag, the
+aggregators talk to Kafka and PostgreSQL over the private network. One aggregator
+in a container (51 000 events/s) is faster than the same process on Windows
+(42 000 events/s above). The two were not compared apart from that, so the
+difference is not explained. The 4 and 8 vCPU runs vary more than the 2 vCPU runs,
+which hardly vary at all.
+
 ## Repeating it
 
 With the stack from `docker compose up -d` and the ingestors collecting data for a
@@ -163,7 +218,10 @@ while (the topics keep three days):
 ```
 uv run python -m tools.record --since 2026-01-15T12:00:00+00:00
 uv run python -m tools.replay data/recordings/<file>.jsonl --aggregators 3
+uv run python -m tools.replay data/recordings/<file>.jsonl --server 4
 ```
+
+The second one builds the image first, which takes a minute the first time.
 
 `record` prints the time span and the longest pause, which shows whether an
 ingestor was down inside the window. `--events` changes the size.

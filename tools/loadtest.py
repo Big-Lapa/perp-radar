@@ -168,3 +168,39 @@ def group_problems(assigned: Sequence[Sequence[int]], partitions: int) -> list[s
     if not found and held != partitions:
         found.append(f"the aggregators held {held} of {partitions} partitions")
     return found
+
+
+@dataclass(frozen=True)
+class Server:
+    """What a small server hands to each part of the stack."""
+
+    vcpus: int
+    kafka_cpus: float
+    postgres_cpus: float
+    aggregators: int
+    aggregator_cpus: float
+    # the same on every size: it is the processors being compared, memory must not run out
+    kafka_memory_mb: int = 1536
+    kafka_heap_mb: int = 1024
+    postgres_memory_mb: int = 1024
+    aggregator_memory_mb: int = 512
+
+
+_SIZES = (2, 4, 8)
+
+
+def server_of(vcpus: int) -> Server:
+    """A quarter to Kafka, a quarter to PostgreSQL, the rest to aggregators of one CPU."""
+    if vcpus not in _SIZES:
+        raise ValueError(f"a server has 2, 4 or 8 vCPU, not {vcpus}")
+    quarter = vcpus / 4
+    return Server(vcpus, quarter, quarter, aggregators=vcpus // 2, aggregator_cpus=1)
+
+
+def cpu_percent(before_ns: int, after_ns: int, seconds: float, limit: float) -> float:
+    """CPU time used between two readings of a container's counter, against its limit."""
+    if seconds <= 0:
+        raise ValueError(f"no time has passed, {seconds} seconds")
+    if after_ns < before_ns:
+        raise ValueError("the counter went back, the container was probably restarted")
+    return (after_ns - before_ns) / (seconds * 1e9 * limit) * 100
