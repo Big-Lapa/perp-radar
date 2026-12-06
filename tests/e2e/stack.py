@@ -17,6 +17,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
+from testcontainers.core.network import Network
 from testcontainers.core.wait_strategies import LogMessageWaitStrategy
 
 from perp_radar import kafka
@@ -34,6 +35,37 @@ def moved(event: Any, seconds: float) -> Any:
     return event.model_copy(update={"event_time": moment, "received_at": moment})
 
 
+def _limit(container: DockerContainer, cpus: float | None, memory_mb: int | None) -> None:
+    """Gives the container a share of the machine: CPU as a quota, memory without swap."""
+    limits: dict[str, Any] = {}
+    if cpus is not None:
+        limits["nano_cpus"] = round(cpus * 1_000_000_000)
+    if memory_mb is not None:
+        limits["mem_limit"] = f"{memory_mb}m"
+        limits["memswap_limit"] = f"{memory_mb}m"
+    container.with_kwargs(**limits)
+
+
+def _limits(container: DockerContainer) -> tuple[float, int]:
+    """CPUs and bytes of memory Docker holds the container to."""
+    wrapped = container.get_wrapped_container()
+    wrapped.reload()
+    host = wrapped.attrs["HostConfig"]
+    return host["NanoCpus"] / 1_000_000_000, int(host["Memory"])
+
+
+def _cpu_nanoseconds(container: DockerContainer) -> int:
+    """All the CPU time the container has used so far."""
+    stats = container.get_wrapped_container().stats(stream=False, one_shot=True)
+    return int(stats["cpu_stats"]["cpu_usage"]["total_usage"])
+
+
+@contextmanager
+def private_network() -> Iterator[Network]:
+    with Network() as network:
+        yield network
+
+
 def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -45,6 +77,14 @@ class Postgres:
         self._container = container
         self._dsn = f"postgresql://perp_radar:perp_radar@127.0.0.1:{port}/perp_radar"
         self.url = self._dsn.replace("postgresql://", "postgresql+asyncpg://")
+        # for containers on the same private network
+        self.internal_url = "postgresql+asyncpg://perp_radar:perp_radar@postgres:5432/perp_radar"
+
+    def limits(self) -> tuple[float, int]:
+        return _limits(self._container)
+
+    def cpu_ns(self) -> int:
+        return _cpu_nanoseconds(self._container)
 
     def stop(self) -> None:
         self._container.get_wrapped_container().stop()
@@ -65,7 +105,12 @@ class Postgres:
 
 
 @contextmanager
-def postgres() -> Iterator[Postgres]:
+def postgres(
+    *,
+    network: Network | None = None,
+    cpus: float | None = None,
+    memory_mb: int | None = None,
+) -> Iterator[Postgres]:
     # a fixed port, because docker may pick another one when the container is restarted
     port = free_port()
     container = PostgresContainer(
@@ -75,13 +120,32 @@ def postgres() -> Iterator[Postgres]:
         dbname="perp_radar",
         driver="asyncpg",
     ).with_bind_ports(5432, port)
+    if network is not None:
+        container.with_network(network).with_network_aliases("postgres")
+    _limit(container, cpus, memory_mb)
     with container:
         yield Postgres(container, port)
 
 
 class Kafka:
-    def __init__(self, address: str) -> None:
+    def __init__(
+        self,
+        address: str,
+        container: DockerContainer | None = None,
+        internal_address: str | None = None,
+    ) -> None:
         self.address = address
+        # where other containers on the private network find it
+        self.internal_address = internal_address
+        self._container = container
+
+    def limits(self) -> tuple[float, int]:
+        assert self._container is not None
+        return _limits(self._container)
+
+    def cpu_ns(self) -> int:
+        assert self._container is not None
+        return _cpu_nanoseconds(self._container)
 
     def create_topics(self, partitions: int) -> None:
         async def create() -> None:
@@ -125,7 +189,15 @@ class Kafka:
 
 
 @contextmanager
-def broker(partitions: int = 3, *, rebalance_delay: float = 0) -> Iterator[Kafka]:
+def broker(
+    partitions: int = 3,
+    *,
+    rebalance_delay: float = 0,
+    network: Network | None = None,
+    cpus: float | None = None,
+    memory_mb: int | None = None,
+    heap_mb: int | None = None,
+) -> Iterator[Kafka]:
     port = free_port()
     # the same image as in docker compose, configured for a single node
     environment = {
@@ -144,12 +216,29 @@ def broker(partitions: int = 3, *, rebalance_delay: float = 0) -> Iterator[Kafka
         # how long a new group waits for more members before it shares out partitions
         "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": str(round(rebalance_delay * 1000)),
     }
+    internal = None
+    if network is not None:
+        # one door for the host, one for the containers beside it
+        internal = "kafka:19092"
+        environment |= {
+            "KAFKA_LISTENERS": "EXTERNAL://:9092,INTERNAL://:19092,CONTROLLER://:9093",
+            "KAFKA_ADVERTISED_LISTENERS": f"EXTERNAL://127.0.0.1:{port},INTERNAL://{internal}",
+            "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP": (
+                "EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+            ),
+            "KAFKA_INTER_BROKER_LISTENER_NAME": "INTERNAL",
+        }
+    if heap_mb is not None:
+        environment["KAFKA_HEAP_OPTS"] = f"-Xms{heap_mb}m -Xmx{heap_mb}m"
     container = DockerContainer("apache/kafka:4.3.0").with_bind_ports(9092, port)
+    if network is not None:
+        container.with_network(network).with_network_aliases("kafka")
+    _limit(container, cpus, memory_mb)
     for name, value in environment.items():
         container.with_env(name, value)
     container.waiting_for(LogMessageWaitStrategy("Kafka Server started"))
     with container:
-        cluster = Kafka(f"127.0.0.1:{port}")
+        cluster = Kafka(f"127.0.0.1:{port}", container, internal)
         cluster.create_topics(partitions)
         yield cluster
 
@@ -190,6 +279,79 @@ def aggregator(cluster: Kafka, database: Postgres, folder: Path) -> Iterator[Agg
         finally:
             process.kill()
             process.wait()
+
+
+class AggregatorContainer:
+    def __init__(self, container: DockerContainer, log: Path) -> None:
+        self._container = container
+        self._log = log
+
+    @property
+    def alive(self) -> bool:
+        wrapped = self._container.get_wrapped_container()
+        wrapped.reload()
+        return bool(wrapped.status == "running")
+
+    def output(self) -> str:
+        stdout, stderr = self._container.get_logs()
+        return (stdout + stderr).decode(errors="replace")
+
+    def limits(self) -> tuple[float, int]:
+        return _limits(self._container)
+
+    def cpu_ns(self) -> int:
+        return _cpu_nanoseconds(self._container)
+
+    def save_output(self) -> None:
+        self._log.write_text(self.output(), encoding="utf-8")
+
+
+_IMAGE = "perp-radar-aggregator:loadtest"
+
+
+def aggregator_image() -> str:
+    """Builds the image of the service, quickly when nothing it is made of has changed."""
+    root = Path(__file__).resolve().parents[2]
+    build = subprocess.run(
+        ["docker", "build", "--tag", _IMAGE, str(root)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if build.returncode:
+        raise RuntimeError(
+            f"the image was not built:\n{build.stdout[-2000:]}{build.stderr[-2000:]}"
+        )
+    return _IMAGE
+
+
+@contextmanager
+def aggregator_container(
+    cluster: Kafka,
+    database: Postgres,
+    image: str,
+    network: Network,
+    folder: Path,
+    *,
+    cpus: float,
+    memory_mb: int,
+) -> Iterator[AggregatorContainer]:
+    """Starts the service in its own container beside the broker and the database."""
+    assert cluster.internal_address is not None
+    container = (
+        DockerContainer(image)
+        .with_env("KAFKA_BOOTSTRAP_SERVERS", cluster.internal_address)
+        .with_env("DATABASE_URL", database.internal_url)
+        .with_env("LOG_LEVEL", "INFO")
+        .with_network(network)
+    )
+    _limit(container, cpus, memory_mb)
+    with container:
+        service = AggregatorContainer(container, folder / "aggregator.log")
+        try:
+            yield service
+        finally:
+            service.save_output()
 
 
 def eventually[T](read: Callable[[], T], accept: Callable[[T], bool], *, timeout: float = 60) -> T:
