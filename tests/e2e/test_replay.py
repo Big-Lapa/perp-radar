@@ -125,3 +125,25 @@ def test_replayed_recording_gives_the_same_bars(
     assert report.bars == 3
     assert report.summary.total == EVERYTHING
     assert report.summary.samples[-1].lag == 0
+
+
+def test_several_aggregators_share_a_recording(
+    source: tuple[Kafka, datetime], tmp_path: Path
+) -> None:
+    cluster, _ = source
+    path = tmp_path / "all.jsonl"
+    record(cluster.address, path, events=1000)
+
+    report = replay(path, tmp_path, aggregators=2)
+
+    # includes the group having settled at once
+    assert report.problems == []
+    assert report.stored == report.expected == Totals(5, Decimal(9), Decimal(200))
+    assert report.dead_letters == 0
+    assert report.bars == 3
+    assert report.summary.samples[-1].lag == 0
+    # half of the 6 partitions of each of the 3 topics
+    assert report.assigned == [9, 9]
+    assert 1 <= report.ceiling <= 2
+    assert (tmp_path / "aggregator-1" / "aggregator.log").exists()
+    assert (tmp_path / "aggregator-2" / "aggregator.log").exists()
